@@ -62,7 +62,7 @@ func TestStorageClassLifecycle(t *testing.T) {
 			response = []any{location}
 		case "GET /v1/locations/default":
 			response = location
-		case "PUT /v1/basins/" + basinName:
+		case "POST /v1/basins":
 			var config struct {
 				DefaultStreamConfig json.RawMessage `json:"default_stream_config"`
 			}

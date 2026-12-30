@@ -52,7 +52,7 @@ func (r *BasinResource) Metadata(_ context.Context, req resource.MetadataRequest
 
 func (r *BasinResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Manages an S2 basin.",
+		Description: "Manages an S2 basin. Creating a basin that already exists fails; import it instead.",
 		Attributes: map[string]schema.Attribute{
 			"name": schema.StringAttribute{
 				Required: true,
@@ -198,12 +198,12 @@ func (r *BasinResource) Create(ctx context.Context, req resource.CreateRequest, 
 		return
 	}
 
-	ensureArgs := s2.EnsureBasinArgs{
+	createArgs := s2.CreateBasinArgs{
 		Basin: s2.BasinName(plan.Name.ValueString()),
 	}
 	if !plan.Location.IsNull() && !plan.Location.IsUnknown() {
 		location := s2.LocationName(plan.Location.ValueString())
-		ensureArgs.Location = &location
+		createArgs.Location = &location
 	}
 
 	basinConfig := &s2.BasinConfig{}
@@ -243,11 +243,19 @@ func (r *BasinResource) Create(ctx context.Context, req resource.CreateRequest, 
 		}
 	}
 	if setConfig {
-		ensureArgs.Config = basinConfig
+		createArgs.Config = basinConfig
 	}
 
-	ensureResp, err := oneAtATime(ctx, r.client.Basins.Ensure, ensureArgs)
+	basin, err := oneAtATime(ctx, r.client.Basins.Create, createArgs)
 	if err != nil {
+		if isResourceAlreadyExists(err) {
+			resp.Diagnostics.AddError(
+				"Basin Already Exists",
+				fmt.Sprintf("Basin name %q is already taken. If the basin is in your account, for example because an earlier apply was interrupted, import it. "+
+					"Basin names are globally unique, so another account may also be using it.", plan.Name.ValueString()),
+			)
+			return
+		}
 		if isBasinDeletionPending(err) {
 			resp.Diagnostics.AddError(
 				"Basin Deletion Pending",
@@ -266,13 +274,18 @@ func (r *BasinResource) Create(ctx context.Context, req resource.CreateRequest, 
 		return
 	}
 
-	config, err := oneAtATime(ctx, r.client.Basins.GetConfig, ensureResp.Basin.Name)
+	config, err := oneAtATime(ctx, r.client.Basins.GetConfig, basin.Name)
 	if err != nil {
-		resp.Diagnostics.AddError("Failed Reading Basin Configuration", err.Error())
-		return
+		// Without state, the next apply would find the basin already taken. With an
+		// error, Terraform would replace it.
+		resp.Diagnostics.AddWarning(
+			"Basin Configuration Not Read Back",
+			fmt.Sprintf("Basin %q was created, but reading its configuration failed. The next refresh will retry.\n\n%s", plan.Name.ValueString(), err),
+		)
+		config = basinConfig
 	}
 
-	state := flattenBasinModelFromAPI(ctx, ensureResp.Basin, config)
+	state := flattenBasinModelFromAPI(ctx, *basin, config)
 	state.Name = plan.Name
 	if (state.Location.IsNull() || state.Location.IsUnknown()) && !plan.Location.IsNull() && !plan.Location.IsUnknown() {
 		state.Location = plan.Location

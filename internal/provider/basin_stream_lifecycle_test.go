@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/s2-streamstore/s2-sdk-go/s2"
 )
 
@@ -69,7 +70,11 @@ func (f *fakeS2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch r.Method + " " + r.URL.Path {
-	case "PUT /v1/basins/" + fakeBasinName:
+	case "POST /v1/basins":
+		if f.basin != nil {
+			fail(http.StatusConflict, "resource_already_exists")
+			return
+		}
 		f.basin = map[string]any{}
 		if config, ok := body["config"].(map[string]any); ok {
 			mergeConfig(f.basin, config)
@@ -260,6 +265,51 @@ func TestBasinDefaultStreamConfigTransitions(t *testing.T) {
 			resource.UnitTest(t, resource.TestCase{ProtoV6ProviderFactories: testAccProtoV6ProviderFactories(), Steps: steps})
 		})
 	}
+}
+
+func TestBasinCreateLeavesExistingBasinAlone(t *testing.T) {
+	fake := &fakeS2{resolveDefaults: true, basin: map[string]any{"create_stream_on_append": true}}
+	url := startFakeS2(t, fake)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories(),
+		Steps: []resource.TestStep{{
+			Config:      fakeBasinConfig(url, ""),
+			ExpectError: regexp.MustCompile("Basin Already Exists"),
+		}},
+	})
+	if fake.basin["create_stream_on_append"] != true || fake.basinDeletes != 0 {
+		t.Fatalf("existing basin was changed: %v, %d deletes", fake.basin, fake.basinDeletes)
+	}
+}
+
+// A new basin whose config cannot be read back must neither be forgotten, which
+// would block the next apply, nor be replaced.
+func TestBasinKeptWhenReadBackFails(t *testing.T) {
+	fake := &fakeS2{resolveDefaults: true, configStatus: http.StatusForbidden}
+	url := startFakeS2(t, fake)
+	config := fakeBasinConfig(url, "default_stream_config {\n retention_policy { age = 86400 }\n}")
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories(),
+		Steps: []resource.TestStep{
+			{
+				// The apply succeeds, but the refresh after it fails too.
+				Config:      config,
+				ExpectError: regexp.MustCompile("Failed Reading Basin"),
+			},
+			{
+				PreConfig: func() {
+					fake.mu.Lock()
+					defer fake.mu.Unlock()
+					fake.configStatus = 0
+				},
+				Config: config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("s2_basin.test", plancheck.ResourceActionNoop),
+				}},
+				Check: resource.TestCheckResourceAttr("s2_basin.test", "default_stream_config.storage_class", "express"),
+			},
+		},
+	})
 }
 
 func TestBasinRejectsEmptyRetentionPolicy(t *testing.T) {

@@ -3,12 +3,12 @@
 page_title: "s2_stream Resource - s2"
 subcategory: ""
 description: |-
-  Manages an S2 stream in a basin.
+  Manages an S2 stream in a basin. Creating a stream that already exists takes it over and resets its configuration to match, with a warning. Import it first to review the changes.
 ---
 
 # s2_stream (Resource)
 
-Manages an S2 stream in a basin.
+Manages an S2 stream in a basin. Creating a stream that already exists takes it over and resets its configuration to match, with a warning. Import it first to review the changes.
 
 ## Example Usage
 

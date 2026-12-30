@@ -3,12 +3,12 @@
 page_title: "s2_basin Resource - s2"
 subcategory: ""
 description: |-
-  Manages an S2 basin.
+  Manages an S2 basin. Creating a basin that already exists fails; import it instead.
 ---
 
 # s2_basin (Resource)
 
-Manages an S2 basin.
+Manages an S2 basin. Creating a basin that already exists fails; import it instead.
 
 ## Example Usage
 

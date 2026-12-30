@@ -52,7 +52,7 @@ func (r *StreamResource) Metadata(_ context.Context, req resource.MetadataReques
 
 func (r *StreamResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Manages an S2 stream in a basin.",
+		Description: "Manages an S2 stream in a basin. Creating a stream that already exists takes it over and resets its configuration to match, with a warning. Import it first to review the changes.",
 		Attributes: map[string]schema.Attribute{
 			"basin": schema.StringAttribute{
 				Required: true,
@@ -224,6 +224,13 @@ func (r *StreamResource) Create(ctx context.Context, req resource.CreateRequest,
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to Create Stream", err.Error())
 		return
+	}
+	// Producers can create streams before Terraform does, so this is not an error.
+	if ensureResp.Result == s2.ProvisionResultUpdated {
+		resp.Diagnostics.AddWarning(
+			"Existing Stream Reconfigured",
+			fmt.Sprintf("Stream %q already existed in basin %q. Terraform now manages it, and its configuration was replaced with the planned one.", plan.Name.ValueString(), plan.Basin.ValueString()),
+		)
 	}
 
 	cfg, err := r.client.Basin(plan.Basin.ValueString()).Streams.GetConfig(ctx, s2.StreamName(plan.Name.ValueString()))
