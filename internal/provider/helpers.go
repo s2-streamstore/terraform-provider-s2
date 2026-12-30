@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -17,10 +18,12 @@ import (
 )
 
 const (
-	basinAsyncTimeout   = 5 * time.Minute
-	streamDeleteTimeout = 2 * time.Minute
+	basinAsyncTimeout   = 10 * time.Minute
+	streamDeleteTimeout = 5 * time.Minute
 	initialPollBackoff  = 500 * time.Millisecond
 	maxPollBackoff      = 5 * time.Second
+
+	minAgeSecsDescription = "Minimum age in seconds before an empty stream is deleted. Set to 0 to disable. Removing only this attribute can keep its current value."
 )
 
 type StreamConfigModel struct {
@@ -160,7 +163,7 @@ func flattenStreamConfig(cfg *s2.StreamConfig) StreamConfigModel {
 	}
 
 	if cfg == nil {
-		return model
+		cfg = &s2.StreamConfig{}
 	}
 
 	model.StorageClass = types.StringPointerValue(cfg.StorageClass)
@@ -668,26 +671,29 @@ func waitForStreamDeletion(ctx context.Context, client *s2.Client, basin string,
 
 	for {
 		_, err := client.Basin(basin).Streams.GetConfig(ctx, name)
-		if err != nil {
-			if isNotFound(err) {
-				return nil
-			}
-			if isBasinDeletionPending(err) {
-				return nil
-			}
-			if isStreamDeletionPending(err) || isTransactionConflict(err) {
-				if err := sleepWithBackoff(ctx, deadline, &backoff); err != nil {
-					return fmt.Errorf("timed out waiting for stream %q in basin %q deletion", name, basin)
-				}
-				continue
-			}
+		// The delete was already accepted, so a stream that is readable again is
+		// a new one with the same name, for example created by an append.
+		if err == nil || isNotFound(err) || isBasinDeletionPending(err) {
+			return nil
+		}
+		if !isStreamDeletionPending(err) && !isTransactionConflict(err) {
 			return err
 		}
-
 		if err := sleepWithBackoff(ctx, deadline, &backoff); err != nil {
 			return fmt.Errorf("timed out waiting for stream %q in basin %q deletion", name, basin)
 		}
 	}
+}
+
+// accountMu serializes account-level calls. S2 rate limits them per account, and
+// Terraform's concurrent operations would otherwise use up their retries
+// competing with each other for the same slots.
+var accountMu sync.Mutex
+
+func oneAtATime[A, R any](ctx context.Context, call func(context.Context, A) (R, error), args A) (R, error) {
+	accountMu.Lock()
+	defer accountMu.Unlock()
+	return call(ctx, args)
 }
 
 // hasErrorCode reports whether err is a server error carrying one of codes. A
@@ -732,7 +738,7 @@ func isStreamDeletionPending(err error) bool {
 // Resources that are still being deleted are included.
 
 func findBasinByName(ctx context.Context, client *s2.Client, name s2.BasinName) (s2.BasinInfo, bool, error) {
-	page, err := client.Basins.List(ctx, &s2.ListBasinsArgs{Prefix: string(name), Limit: new(1)})
+	page, err := oneAtATime(ctx, client.Basins.List, &s2.ListBasinsArgs{Prefix: string(name), Limit: new(1)})
 	if err != nil {
 		return s2.BasinInfo{}, false, err
 	}
@@ -754,7 +760,7 @@ func findStreamByName(ctx context.Context, client *s2.Client, basin string, name
 }
 
 func findAccessTokenByID(ctx context.Context, client *s2.Client, id s2.AccessTokenID) (s2.AccessTokenInfo, bool, error) {
-	page, err := client.AccessTokens.List(ctx, &s2.ListAccessTokensArgs{Prefix: string(id), Limit: new(1)})
+	page, err := oneAtATime(ctx, client.AccessTokens.List, &s2.ListAccessTokensArgs{Prefix: string(id), Limit: new(1)})
 	if err != nil {
 		return s2.AccessTokenInfo{}, false, err
 	}

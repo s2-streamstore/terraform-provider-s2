@@ -42,8 +42,20 @@ func requiresReplaceIfExpiryChanged() planmodifier.String {
 	const description = "Requires replacement if the expiry is a different point in time."
 	return stringplanmodifier.RequiresReplaceIf(
 		func(_ context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+			// Without expires_at the token keeps the expiry it was issued with.
+			if req.ConfigValue.IsNull() {
+				return
+			}
 			planned, err := time.Parse(time.RFC3339, req.PlanValue.ValueString())
 			resp.RequiresReplace = err != nil || !isSameInstant(req.StateValue, planned)
+			if resp.RequiresReplace && err == nil && planned.Before(time.Now()) {
+				// The live token would be revoked before S2 rejects its replacement.
+				resp.Diagnostics.AddAttributeError(
+					req.Path,
+					"Access Token Expiry In The Past",
+					"S2 does not issue tokens that have already expired. Set expires_at to a future time.",
+				)
+			}
 		},
 		description, description,
 	)

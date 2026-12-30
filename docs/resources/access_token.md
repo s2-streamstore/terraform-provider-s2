@@ -50,12 +50,12 @@ resource "s2_access_token" "example" {
 ### Required
 
 - `scope` (Attributes) (see [below for nested schema](#nestedatt--scope))
-- `token_id` (String)
+- `token_id` (String) Unique ID of the token. With create_before_destroy, every replacement needs a new ID.
 
 ### Optional
 
-- `auto_prefix_streams` (Boolean)
-- `expires_at` (String) RFC3339 timestamp when the token expires, for example 2030-01-01T00:00:00Z.
+- `auto_prefix_streams` (Boolean) Whether to add scope.streams.prefix to stream names automatically. Defaults to false.
+- `expires_at` (String) RFC3339 timestamp when the token expires, for example 2030-01-01T00:00:00Z. If omitted at creation, the token inherits the expiry of the issuing token. Removing this later keeps the current expiry.
 
 ### Read-Only
 

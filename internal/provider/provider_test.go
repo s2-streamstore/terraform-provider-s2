@@ -14,8 +14,8 @@ import (
 func testAccPreCheck(t *testing.T) {
 	t.Helper()
 
-	if testAccIsLite() && strings.TrimSpace(os.Getenv("S2_ACCOUNT_ENDPOINT")) == "" {
-		t.Skip("S2_ACCOUNT_ENDPOINT must be set when S2_ACC_TARGET=lite")
+	if testAccIsLite() && (strings.TrimSpace(os.Getenv("S2_ACCOUNT_ENDPOINT")) == "" || strings.TrimSpace(os.Getenv("S2_BASIN_ENDPOINT")) == "") {
+		t.Skip("S2_ACCOUNT_ENDPOINT and S2_BASIN_ENDPOINT must be set when S2_ACC_TARGET=lite")
 	}
 
 	if strings.TrimSpace(os.Getenv("S2_ACCESS_TOKEN")) == "" && testAccIsLite() {

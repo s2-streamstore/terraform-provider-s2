@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"strings"
@@ -48,11 +49,11 @@ func (p *S2Provider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 			},
 			"account_endpoint": providerschema.StringAttribute{
 				Optional:    true,
-				Description: "S2 account endpoint. Can also be set via S2_ACCOUNT_ENDPOINT. Defaults to the S2 production endpoint.",
+				Description: "S2 account endpoint. Can also be set via S2_ACCOUNT_ENDPOINT. Defaults to the S2 production endpoint. Set basin_endpoint as well when using http.",
 			},
 			"basin_endpoint": providerschema.StringAttribute{
 				Optional:    true,
-				Description: "S2 basin endpoint. Supports {basin} placeholder (e.g. \"{basin}.b.s2.dev\"). Can also be set via S2_BASIN_ENDPOINT. Defaults to the S2 production endpoint.",
+				Description: "S2 basin endpoint. Supports a leading {basin} label (e.g. \"{basin}.b.s2.dev\"). Must use the same scheme as account_endpoint, and no path other than /v1. Can also be set via S2_BASIN_ENDPOINT. Defaults to the S2 production endpoint.",
 			},
 		},
 	}
@@ -63,6 +64,19 @@ func (p *S2Provider) Configure(ctx context.Context, req provider.ConfigureReques
 
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// Falling back to the environment or to production here could send requests,
+	// and the access token, to the wrong place.
+	if config.AccessToken.IsUnknown() || config.AccountEndpoint.IsUnknown() || config.BasinEndpoint.IsUnknown() {
+		client, err := newUnknownConfigClient()
+		if err != nil {
+			resp.Diagnostics.AddError("Invalid S2 Client Configuration", err.Error())
+			return
+		}
+		resp.DataSourceData = client
+		resp.ResourceData = client
 		return
 	}
 
@@ -90,12 +104,19 @@ func (p *S2Provider) Configure(ctx context.Context, req provider.ConfigureReques
 
 	client, err := s2.New(accessToken, &s2.ClientOptions{
 		Endpoints: clientEndpoints(accountEndpoint, basinEndpoint),
-		// The SDK's own connection pool ignores proxy environment variables.
-		// An http.Client on the default transport honors them.
+		// Use net/http's default transport: the SDK's own connection pool ignores
+		// proxy environment variables and requires HTTP/2.
 		HTTPClient: &http.Client{},
 	})
 	if err != nil {
-		resp.Diagnostics.AddError("Invalid S2 Client Configuration", err.Error())
+		detail := err.Error()
+		if accountEndpoint == "" && basinEndpoint != "" {
+			detail += "\n\naccount_endpoint is not set, so it defaults to https://" + defaultAccountEndpoint + "."
+		}
+		if basinEndpoint == "" && accountEndpoint != "" {
+			detail += "\n\nbasin_endpoint is not set, so it defaults to https://" + defaultBasinEndpoint + "."
+		}
+		resp.Diagnostics.AddError("Invalid S2 Client Configuration", detail)
 		return
 	}
 	resp.DataSourceData = client
@@ -152,4 +173,21 @@ func normalizeEndpoint(endpoint string) string {
 		return "http://" + endpoint
 	}
 	return endpoint
+}
+
+// newUnknownConfigClient returns a client for planning while the provider
+// configuration is not fully known. Every request fails without being sent, so
+// new resources can be planned but nothing can be read.
+func newUnknownConfigClient() (*s2.Client, error) {
+	return s2.New("unknown", &s2.ClientOptions{
+		Endpoints:   &s2.Endpoints{Account: "unknown.invalid", Basin: "{basin}.unknown.invalid"},
+		HTTPClient:  &http.Client{Transport: unknownConfigTransport{}},
+		RetryConfig: &s2.RetryConfig{MaxAttempts: new(1)},
+	})
+}
+
+type unknownConfigTransport struct{}
+
+func (unknownConfigTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("the s2 provider configuration depends on values that are not known until apply")
 }

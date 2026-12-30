@@ -10,8 +10,8 @@ import (
 var _ validator.Object = retentionPolicySetValidator{}
 
 // retentionPolicySetValidator rejects a retention_policy block that sets
-// neither age nor infinite. Streams always have a resolved policy, so an empty
-// block can never match what the server returns.
+// neither age nor infinite. S2 returns the policy that is in effect, so an
+// empty block cannot match it.
 type retentionPolicySetValidator struct{}
 
 func (v retentionPolicySetValidator) Description(_ context.Context) string {
@@ -37,7 +37,7 @@ func (v retentionPolicySetValidator) ValidateObject(ctx context.Context, req val
 		resp.Diagnostics.AddAttributeError(
 			req.Path,
 			"Empty Retention Policy",
-			"Set age or infinite, or omit the retention_policy block to use the basin's default.",
+			"Set age or infinite, or omit the retention_policy block to use the default.",
 		)
 	}
 }

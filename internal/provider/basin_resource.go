@@ -88,8 +88,9 @@ func (r *BasinResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 				},
 			},
 			"stream_cipher": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
+				Optional:    true,
+				Computed:    true,
+				Description: "Encryption algorithm for new streams. Removing this keeps the basin's current algorithm.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
@@ -110,12 +111,16 @@ func (r *BasinResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 						Optional:    true,
 						Computed:    true,
 						PlanModifiers: []planmodifier.String{
-							stringplanmodifier.UseStateForUnknown(),
+							// The prior value is null when the block is being added.
+							stringplanmodifier.UseNonNullStateForUnknown(),
 						},
 					},
 				},
 				Blocks: map[string]schema.Block{
 					"retention_policy": schema.SingleNestedBlock{
+						Validators: []validator.Object{
+							retentionPolicySetValidator{},
+						},
 						Attributes: map[string]schema.Attribute{
 							"age": schema.Int64Attribute{
 								Optional: true,
@@ -154,8 +159,9 @@ func (r *BasinResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 					"delete_on_empty": schema.SingleNestedBlock{
 						Attributes: map[string]schema.Attribute{
 							"min_age_secs": schema.Int64Attribute{
-								Optional: true,
-								Computed: true,
+								Optional:    true,
+								Computed:    true,
+								Description: minAgeSecsDescription,
 								Validators: []validator.Int64{
 									int64validator.AtLeast(0),
 								},
@@ -240,7 +246,7 @@ func (r *BasinResource) Create(ctx context.Context, req resource.CreateRequest, 
 		ensureArgs.Config = basinConfig
 	}
 
-	ensureResp, err := r.client.Basins.Ensure(ctx, ensureArgs)
+	ensureResp, err := oneAtATime(ctx, r.client.Basins.Ensure, ensureArgs)
 	if err != nil {
 		if isBasinDeletionPending(err) {
 			resp.Diagnostics.AddError(
@@ -260,7 +266,7 @@ func (r *BasinResource) Create(ctx context.Context, req resource.CreateRequest, 
 		return
 	}
 
-	config, err := r.client.Basins.GetConfig(ctx, ensureResp.Basin.Name)
+	config, err := oneAtATime(ctx, r.client.Basins.GetConfig, ensureResp.Basin.Name)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed Reading Basin Configuration", err.Error())
 		return
@@ -284,29 +290,10 @@ func (r *BasinResource) Read(ctx context.Context, req resource.ReadRequest, resp
 	}
 
 	name := s2.BasinName(state.Name.ValueString())
-	config, err := r.client.Basins.GetConfig(ctx, name)
+	config, err := oneAtATime(ctx, r.client.Basins.GetConfig, name)
 	if err != nil {
 		if isNotFound(err) || isBasinDeletionPending(err) {
 			resp.State.RemoveResource(ctx)
-			return
-		}
-		if isUnavailable(err) {
-			basinInfo, found, listErr := findBasinByName(ctx, r.client, name)
-			if listErr != nil {
-				resp.Diagnostics.AddError("Failed Listing Basin", listErr.Error())
-				return
-			}
-			if !found {
-				resp.State.RemoveResource(ctx)
-				return
-			}
-
-			newState := state
-			newState.State = basinStateValue(basinInfo)
-			if basinInfo.Location != nil {
-				newState.Location = types.StringValue(string(*basinInfo.Location))
-			}
-			resp.Diagnostics.Append(resp.State.Set(ctx, &newState)...)
 			return
 		}
 		resp.Diagnostics.AddError("Failed Reading Basin", err.Error())
@@ -318,7 +305,7 @@ func (r *BasinResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		resp.Diagnostics.AddError("Failed Listing Basin", err.Error())
 		return
 	}
-	if !found {
+	if !found || basinInfo.DeletedAt != nil {
 		resp.State.RemoveResource(ctx)
 		return
 	}
@@ -390,7 +377,7 @@ func (r *BasinResource) Update(ctx context.Context, req resource.UpdateRequest, 
 		reconfigure.ClearDefaultStreamConfig = true
 	}
 
-	config, err := r.client.Basins.Reconfigure(ctx, s2.ReconfigureBasinArgs{
+	config, err := oneAtATime(ctx, r.client.Basins.Reconfigure, s2.ReconfigureBasinArgs{
 		Basin:  s2.BasinName(plan.Name.ValueString()),
 		Config: reconfigure,
 	})
@@ -461,7 +448,7 @@ func (r *BasinResource) ImportState(ctx context.Context, req resource.ImportStat
 		return
 	}
 
-	config, err := r.client.Basins.GetConfig(ctx, s2.BasinName(req.ID))
+	config, err := oneAtATime(ctx, r.client.Basins.GetConfig, s2.BasinName(req.ID))
 	if err != nil {
 		resp.Diagnostics.AddError("Failed Reading Basin Configuration", err.Error())
 		return

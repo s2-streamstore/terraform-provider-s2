@@ -63,7 +63,7 @@ resource "s2_stream" "example" {
 
 Optional:
 
-- `min_age_secs` (Number)
+- `min_age_secs` (Number) Minimum age in seconds before an empty stream is deleted. Set to 0 to disable. Removing only this attribute can keep its current value.
 
 
 <a id="nestedblock--retention_policy"></a>

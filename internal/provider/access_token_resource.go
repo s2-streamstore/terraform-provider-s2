@@ -2,7 +2,9 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
@@ -10,6 +12,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -52,7 +55,8 @@ func (r *AccessTokenResource) Schema(_ context.Context, _ resource.SchemaRequest
 		Description: "Issues and revokes S2 access tokens.",
 		Attributes: map[string]schema.Attribute{
 			"token_id": schema.StringAttribute{
-				Required: true,
+				Required:    true,
+				Description: "Unique ID of the token. With create_before_destroy, every replacement needs a new ID.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
@@ -69,17 +73,18 @@ func (r *AccessTokenResource) Schema(_ context.Context, _ resource.SchemaRequest
 				},
 			},
 			"auto_prefix_streams": schema.BoolAttribute{
-				Optional: true,
-				Computed: true,
+				Optional:    true,
+				Computed:    true,
+				Default:     booldefault.StaticBool(false),
+				Description: "Whether to add scope.streams.prefix to stream names automatically. Defaults to false.",
 				PlanModifiers: []planmodifier.Bool{
 					boolplanmodifier.RequiresReplace(),
-					boolplanmodifier.UseStateForUnknown(),
 				},
 			},
 			"expires_at": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "RFC3339 timestamp when the token expires, for example 2030-01-01T00:00:00Z.",
+				Description: "RFC3339 timestamp when the token expires, for example 2030-01-01T00:00:00Z. If omitted at creation, the token inherits the expiry of the issuing token. Removing this later keeps the current expiry.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 					requiresReplaceIfExpiryChanged(),
@@ -108,9 +113,9 @@ func (r *AccessTokenResource) Schema(_ context.Context, _ resource.SchemaRequest
 							setvalidator.ValueStringsAre(stringvalidator.OneOf(accessTokenOperations()...)),
 						},
 					},
-					"basins":        resourceSetAttributeSchema(),
-					"streams":       resourceSetAttributeSchema(),
-					"access_tokens": resourceSetAttributeSchema(),
+					"basins":        resourceSetAttributeSchema(basinScopeExact, basinScopePrefix),
+					"streams":       resourceSetAttributeSchema(streamScopeExact, streamScopePrefix),
+					"access_tokens": resourceSetAttributeSchema(tokenScopeExact, tokenScopePrefix),
 					"op_groups": schema.SingleNestedAttribute{
 						Optional: true,
 						Attributes: map[string]schema.Attribute{
@@ -128,21 +133,39 @@ func (r *AccessTokenResource) Schema(_ context.Context, _ resource.SchemaRequest
 	}
 }
 
-func resourceSetAttributeSchema() schema.SingleNestedAttribute {
+// Scope values follow the server's rules, because an invalid one would only be
+// rejected after the token being replaced was revoked. An empty exact matches
+// nothing and an empty prefix matches everything, so both are valid.
+var (
+	basinScopeExact = []validator.String{stringvalidator.RegexMatches(
+		regexp.MustCompile(`^([a-z0-9][a-z0-9-]{6,46}[a-z0-9])?$`),
+		"must be empty or a basin name: 8 to 48 lowercase letters, numbers, and hyphens, not beginning or ending with a hyphen",
+	)}
+	basinScopePrefix = []validator.String{stringvalidator.RegexMatches(
+		regexp.MustCompile(`^([a-z0-9][a-z0-9-]{0,47})?$`),
+		"must be at most 48 lowercase letters, numbers, and hyphens, not beginning with a hyphen",
+	)}
+	streamScopeExact  = []validator.String{stringvalidator.LengthAtMost(512), stringvalidator.NoneOf(".", "..")}
+	streamScopePrefix = []validator.String{stringvalidator.LengthAtMost(512)}
+	tokenScopeExact   = []validator.String{stringvalidator.LengthAtMost(96), stringvalidator.NoneOf(".", "..")}
+	tokenScopePrefix  = []validator.String{stringvalidator.LengthAtMost(96)}
+)
+
+func resourceSetAttributeSchema(exact, prefix []validator.String) schema.SingleNestedAttribute {
 	return schema.SingleNestedAttribute{
 		Optional: true,
 		Attributes: map[string]schema.Attribute{
 			"exact": schema.StringAttribute{
 				Optional: true,
-				Validators: []validator.String{
+				Validators: append([]validator.String{
 					stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("prefix")),
-				},
+				}, exact...),
 			},
 			"prefix": schema.StringAttribute{
 				Optional: true,
-				Validators: []validator.String{
+				Validators: append([]validator.String{
 					stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("exact")),
-				},
+				}, prefix...),
 			},
 		},
 	}
@@ -282,16 +305,22 @@ func (r *AccessTokenResource) Create(ctx context.Context, req resource.CreateReq
 		issueArgs.ExpiresAt = &expiresAt
 	}
 
-	issueResp, err := r.client.AccessTokens.Issue(ctx, issueArgs)
+	issueResp, err := oneAtATime(ctx, r.client.AccessTokens.Issue, issueArgs)
 	if err != nil {
 		if isResourceAlreadyExists(err) {
 			resp.Diagnostics.AddError(
 				"Access Token Already Exists",
-				fmt.Sprintf("Access token %q already exists.", plan.TokenID.ValueString()),
+				fmt.Sprintf("Access token %q already exists. If it just expired, S2 may take a minute to free its ID. If it is being replaced with create_before_destroy, give the new token a different token_id.", plan.TokenID.ValueString()),
 			)
 			return
 		}
-		resp.Diagnostics.AddError("Failed Issuing Access Token", err.Error())
+		detail := err.Error()
+		var s2Err s2.S2Error
+		if errors.As(err, &s2Err) && !s2Err.HasNoSideEffects() {
+			detail += fmt.Sprintf("\n\nAccess token %q may have been issued anyway. Terraform does not track it and its secret is lost. "+
+				"If it exists, revoke it before applying again.", plan.TokenID.ValueString())
+		}
+		resp.Diagnostics.AddError("Failed Issuing Access Token", detail)
 		return
 	}
 
@@ -316,7 +345,11 @@ func (r *AccessTokenResource) Create(ctx context.Context, req resource.CreateReq
 	// Without expires_at, the token inherits the expiry of the issuing token.
 	info, found, err := findAccessTokenByID(ctx, r.client, issueArgs.ID)
 	if err != nil {
-		resp.Diagnostics.AddError("Failed Verifying Access Token", err.Error())
+		// An error would taint the token, and the next apply would rotate its secret.
+		resp.Diagnostics.AddWarning(
+			"Access Token Expiry Unknown",
+			fmt.Sprintf("Access token %q was issued, but reading its expiry failed. The next refresh will retry.\n\n%s", plan.TokenID.ValueString(), err),
+		)
 		return
 	}
 	if !found {

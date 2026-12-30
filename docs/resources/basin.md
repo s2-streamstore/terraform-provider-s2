@@ -52,7 +52,7 @@ resource "s2_basin" "example" {
 - `create_stream_on_read` (Boolean)
 - `default_stream_config` (Block, Optional) Default configuration for new streams. Omit this block to leave these defaults managed by S2. (see [below for nested schema](#nestedblock--default_stream_config))
 - `location` (String)
-- `stream_cipher` (String)
+- `stream_cipher` (String) Encryption algorithm for new streams. Removing this keeps the basin's current algorithm.
 
 ### Read-Only
 
@@ -73,7 +73,7 @@ Optional:
 
 Optional:
 
-- `min_age_secs` (Number)
+- `min_age_secs` (Number) Minimum age in seconds before an empty stream is deleted. Set to 0 to disable. Removing only this attribute can keep its current value.
 
 
 <a id="nestedblock--default_stream_config--retention_policy"></a>

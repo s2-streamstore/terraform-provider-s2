@@ -34,6 +34,8 @@ func TestAccStreamResource_basic(t *testing.T) {
 				ImportStateId:                        fmt.Sprintf("%s/%s", basinName, streamName),
 				ImportStateVerify:                    true,
 				ImportStateVerifyIdentifierAttribute: "name",
+				// Import shows the settings that the config leaves out.
+				ImportStateVerifyIgnore: []string{"retention_policy", "timestamping", "delete_on_empty"},
 			},
 		},
 	})

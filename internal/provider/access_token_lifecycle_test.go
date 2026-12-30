@@ -23,6 +23,8 @@ type fakeTokenServer struct {
 	token    *s2.AccessTokenInfo
 	issued   int
 	failList bool
+	// failIssue makes the server issue a token but answer with an error.
+	failIssue bool
 }
 
 func (f *fakeTokenServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +51,11 @@ func (f *fakeTokenServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.token = &s2.AccessTokenInfo{ID: args.ID, Scope: args.Scope, AutoPrefixStreams: args.AutoPrefixStreams, ExpiresAt: &expiresAt}
 		f.issued++
+		if f.failIssue {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = fmt.Fprint(w, `{"code":"other","message":"response lost"}`)
+			return
+		}
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(s2.IssueAccessTokenResponse{AccessToken: fmt.Sprintf("secret-%d", f.issued)})
 	case r.Method == http.MethodGet && f.failList:
@@ -129,6 +136,30 @@ func TestAccessTokenReplacedOnlyWhenMeaningChanges(t *testing.T) {
 				ConfigPlanChecks: expect(plancheck.ResourceActionReplace),
 				Check:            resource.TestCheckResourceAttr(name, "access_token", "secret-3"),
 			},
+			{
+				Config: testAccessTokenConfig(server.URL,
+					`expires_at = "2031-01-01T00:00:00Z"`,
+					`ops = ["read", "append"]
+					access_tokens = { prefix = "a" }`),
+				ConfigPlanChecks: expect(plancheck.ResourceActionReplace),
+				Check:            resource.TestCheckResourceAttr(name, "access_token", "secret-4"),
+			},
+			{
+				Config: testAccessTokenConfig(server.URL,
+					`expires_at = "2031-01-01T00:00:00Z"`,
+					`ops = ["read"]
+					access_tokens = { prefix = "a" }`),
+				ConfigPlanChecks: expect(plancheck.ResourceActionReplace),
+				Check:            resource.TestCheckResourceAttr(name, "access_token", "secret-5"),
+			},
+			{
+				Config: testAccessTokenConfig(server.URL,
+					`expires_at = "2031-01-01T00:00:00Z"`,
+					`ops = ["read"]
+					access_tokens = { prefix = "ab" }`),
+				ConfigPlanChecks: expect(plancheck.ResourceActionReplace),
+				Check:            resource.TestCheckResourceAttr(name, "access_token", "secret-6"),
+			},
 		},
 	})
 }
@@ -146,19 +177,21 @@ func TestAccessTokenInheritsExpiry(t *testing.T) {
 	})
 }
 
-// A token that was issued but could not be read back must stay in state, so
-// that Terraform revokes it.
-func TestAccessTokenKeptInStateWhenReadBackFails(t *testing.T) {
+// Failing to read back a new token must neither lose it nor rotate its secret.
+func TestAccessTokenKeptWhenReadBackFails(t *testing.T) {
 	fake := &fakeTokenServer{failList: true}
 	server := httptest.NewServer(fake)
 	defer server.Close()
 
+	const name = "s2_access_token.test"
+	config := testAccessTokenConfig(server.URL, "", `ops = ["read"]`)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories(),
 		Steps: []resource.TestStep{
 			{
-				Config:      testAccessTokenConfig(server.URL, "", `ops = ["read"]`),
-				ExpectError: regexp.MustCompile("Failed Verifying Access Token"),
+				// The apply succeeds, but the refresh after it cannot list either.
+				Config:      config,
+				ExpectError: regexp.MustCompile("Failed Reading Access Token"),
 			},
 			{
 				PreConfig: func() {
@@ -166,14 +199,81 @@ func TestAccessTokenKeptInStateWhenReadBackFails(t *testing.T) {
 					defer fake.mu.Unlock()
 					fake.failList = false
 				},
-				Config: testAccessTokenConfig(server.URL, "", `ops = ["read"]`),
+				Config: config,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					plancheck.ExpectResourceAction("s2_access_token.test", plancheck.ResourceActionReplace),
+					plancheck.ExpectResourceAction(name, plancheck.ResourceActionNoop),
 				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(name, "access_token", "secret-1"),
+					resource.TestCheckResourceAttr(name, "expires_at", "2040-01-01T00:00:00Z"),
+				),
 			},
 		},
 	})
 	if fake.token != nil {
 		t.Fatal("token was not revoked")
 	}
+}
+
+func TestAccessTokenRemovingAutoPrefixReplaces(t *testing.T) {
+	fake := &fakeTokenServer{}
+	server := httptest.NewServer(fake)
+	defer server.Close()
+
+	const name = "s2_access_token.test"
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories(),
+		Steps: []resource.TestStep{
+			{Config: testAccessTokenConfig(server.URL, "auto_prefix_streams = true", `ops = ["read"]`)},
+			{
+				Config: testAccessTokenConfig(server.URL, "", `ops = ["read"]`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(name, plancheck.ResourceActionReplace),
+				}},
+				Check: resource.TestCheckResourceAttr(name, "auto_prefix_streams", "false"),
+			},
+		},
+	})
+}
+
+// Replacing a token revokes the old one first, so a value that S2 would reject
+// has to fail the plan while the old token still works.
+func TestAccessTokenSurvivesInvalidChange(t *testing.T) {
+	fake := &fakeTokenServer{}
+	server := httptest.NewServer(fake)
+	defer server.Close()
+
+	valid := testAccessTokenConfig(server.URL, `expires_at = "2030-01-01T00:00:00Z"`, `ops = ["read"]`)
+	steps := []resource.TestStep{{Config: valid}}
+	for _, invalid := range []struct{ expiresAt, scope, err string }{
+		{"2020-01-01T00:00:00Z", "", "Expiry In The Past"},
+		{"9999-12-31T23:59:59Z", "", "Timestamp Too Late"},
+		{"2030-01-01T00:00:00Z", `basins = { exact = "My_Basin" }`, "must be empty or a basin name"},
+		{"2030-01-01T00:00:00Z", `basins = { prefix = "Bad_" }`, "not beginning with a hyphen"},
+		{"2030-01-01T00:00:00Z", `access_tokens = { exact = ".." }`, "Invalid Attribute Value"},
+	} {
+		steps = append(steps, resource.TestStep{
+			Config: testAccessTokenConfig(server.URL,
+				fmt.Sprintf("expires_at = %q", invalid.expiresAt), `ops = ["read"]`+"\n"+invalid.scope),
+			ExpectError: regexp.MustCompile(invalid.err),
+		})
+	}
+	steps = append(steps, resource.TestStep{
+		Config: valid,
+		Check:  resource.TestCheckResourceAttr("s2_access_token.test", "access_token", "secret-1"),
+	})
+	resource.UnitTest(t, resource.TestCase{ProtoV6ProviderFactories: testAccProtoV6ProviderFactories(), Steps: steps})
+}
+
+func TestAccessTokenAmbiguousIssueFailure(t *testing.T) {
+	server := httptest.NewServer(&fakeTokenServer{failIssue: true})
+	defer server.Close()
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories(),
+		Steps: []resource.TestStep{{
+			Config:      testAccessTokenConfig(server.URL, "", `ops = ["read"]`),
+			ExpectError: regexp.MustCompile(`may\s+have\s+been\s+issued\s+anyway`),
+		}},
+	})
 }

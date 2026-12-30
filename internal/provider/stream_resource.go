@@ -24,6 +24,7 @@ var (
 	_ resource.Resource                = &StreamResource{}
 	_ resource.ResourceWithConfigure   = &StreamResource{}
 	_ resource.ResourceWithImportState = &StreamResource{}
+	_ resource.ResourceWithModifyPlan  = &StreamResource{}
 )
 
 type StreamResource struct {
@@ -134,8 +135,9 @@ func (r *StreamResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				},
 				Attributes: map[string]schema.Attribute{
 					"min_age_secs": schema.Int64Attribute{
-						Optional: true,
-						Computed: true,
+						Optional:    true,
+						Computed:    true,
+						Description: minAgeSecsDescription,
 						Validators: []validator.Int64{
 							int64validator.AtLeast(0),
 						},
@@ -163,6 +165,30 @@ func (r *StreamResource) Configure(_ context.Context, req resource.ConfigureRequ
 	r.client = client
 }
 
+// ModifyPlan rejects names that S2 accepts for existing streams but not for new
+// ones. Otherwise a rename would delete the old stream and then fail.
+func (r *StreamResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+
+	var planned, prior types.String
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("name"), &planned)...)
+	if !req.State.Raw.IsNull() {
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("name"), &prior)...)
+	}
+	if resp.Diagnostics.HasError() || planned.IsUnknown() || planned.Equal(prior) {
+		return
+	}
+	if len(planned.ValueString()) > maxNewStreamNameBytes {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("name"),
+			"Stream Name Too Long",
+			fmt.Sprintf("S2 limits the names of new streams to %d bytes. To manage an existing stream with a longer name, import it.", maxNewStreamNameBytes),
+		)
+	}
+}
+
 func (r *StreamResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan StreamResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -181,10 +207,20 @@ func (r *StreamResource) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 
-	ensureResp, err := r.client.Basin(plan.Basin.ValueString()).Streams.Ensure(ctx, s2.EnsureStreamArgs{
-		Stream: s2.StreamName(plan.Name.ValueString()),
-		Config: streamConfig,
-	})
+	// A stream deleted outside Terraform holds its name until deletion finishes.
+	deadline := time.Now().Add(streamDeleteTimeout)
+	backoff := initialPollBackoff
+	var ensureResp *s2.EnsureStreamResponse
+	var err error
+	for {
+		ensureResp, err = r.client.Basin(plan.Basin.ValueString()).Streams.Ensure(ctx, s2.EnsureStreamArgs{
+			Stream: s2.StreamName(plan.Name.ValueString()),
+			Config: streamConfig,
+		})
+		if !isStreamDeletionPending(err) || sleepWithBackoff(ctx, deadline, &backoff) != nil {
+			break
+		}
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to Create Stream", err.Error())
 		return
@@ -242,13 +278,16 @@ func (r *StreamResource) Read(ctx context.Context, req resource.ReadRequest, res
 	newState := flattenStreamModelFromAPI(state.Basin.ValueString(), state.Name.ValueString(), streamInfo, cfg)
 	newState.CreatedAt = types.StringValue(createdAt)
 	newState.Cipher = cipher
-	if state.RetentionPolicy.IsNull() {
+	// Blocks that are not configured stay out of state, except on the first read
+	// after an import, so that the plan shows settings missing from the config.
+	imported := state.CreatedAt.IsNull()
+	if state.RetentionPolicy.IsNull() && !imported {
 		newState.RetentionPolicy = state.RetentionPolicy
 	}
-	if state.Timestamping.IsNull() {
+	if state.Timestamping.IsNull() && !imported {
 		newState.Timestamping = state.Timestamping
 	}
-	if state.DeleteOnEmpty.IsNull() {
+	if state.DeleteOnEmpty.IsNull() && !imported {
 		newState.DeleteOnEmpty = state.DeleteOnEmpty
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &newState)...)
@@ -293,16 +332,16 @@ func (r *StreamResource) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 
-	createdAt := prior.CreatedAt.ValueString()
 	cipher := prior.Cipher
 	streamInfo, found, err := findStreamByName(ctx, r.client, plan.Basin.ValueString(), s2.StreamName(plan.Name.ValueString()))
 	if err == nil && found {
-		createdAt = streamInfo.CreatedAt.Format(time.RFC3339Nano)
 		cipher = cipherValue(streamInfo.Cipher)
 	}
 
 	newState := flattenStreamModelFromAPI(plan.Basin.ValueString(), plan.Name.ValueString(), s2.StreamInfo{}, cfg)
-	newState.CreatedAt = types.StringValue(createdAt)
+	// The plan promised the prior value. If the stream was recreated since, the
+	// next refresh picks that up.
+	newState.CreatedAt = prior.CreatedAt
 	newState.Cipher = cipher
 	if plan.RetentionPolicy.IsNull() {
 		newState.RetentionPolicy = plan.RetentionPolicy
