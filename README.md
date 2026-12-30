@@ -80,6 +80,18 @@ Data sources:
 - `s2_locations` - [`docs/data-sources/locations.md`](./docs/data-sources/locations.md)
 - `s2_default_location` - [`docs/data-sources/default_location.md`](./docs/data-sources/default_location.md)
 
+## Importing
+
+```bash
+terraform import s2_basin.example my-example-basin
+terraform import s2_stream.events my-example-basin/events
+```
+
+After importing, run `terraform plan` before applying. It shows settings that
+are missing from your configuration as being removed. Applying that resets them
+to their defaults, for example from infinite retention to 7 days, so copy the
+ones you want to keep into your configuration first.
+
 ## Examples
 
 The [`examples`](./examples) directory includes ready-to-run configurations:
@@ -100,7 +112,7 @@ The [`examples`](./examples) directory includes ready-to-run configurations:
 
 Requirements:
 
-- Go `1.24+`
+- Go `1.26+`
 - Terraform `>= 1.5.0`
 
 Common commands:

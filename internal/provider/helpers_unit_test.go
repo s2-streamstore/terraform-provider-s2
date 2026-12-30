@@ -19,7 +19,7 @@ func TestIsStreamDeletionPending(t *testing.T) {
 	}{
 		{
 			name: "code and status match",
-			err: &s2.S2Error{
+			err: &s2.ServerError{
 				Code:    "stream_deletion_pending",
 				Message: "Stream is being deleted",
 				Status:  409,
@@ -27,17 +27,17 @@ func TestIsStreamDeletionPending(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "message fallback matches",
-			err: &s2.S2Error{
+			name: "message without code",
+			err: &s2.ServerError{
 				Code:    "",
 				Message: "Stream is being deleted",
 				Status:  409,
 			},
-			want: true,
+			want: false,
 		},
 		{
 			name: "wrong status",
-			err: &s2.S2Error{
+			err: &s2.ServerError{
 				Code:    "stream_deletion_pending",
 				Message: "Stream is being deleted",
 				Status:  404,
@@ -46,7 +46,7 @@ func TestIsStreamDeletionPending(t *testing.T) {
 		},
 		{
 			name: "different conflict code",
-			err: &s2.S2Error{
+			err: &s2.ServerError{
 				Code:    "conflict",
 				Message: "Conflict",
 				Status:  409,
@@ -82,7 +82,7 @@ func TestIsBasinDeletionPending(t *testing.T) {
 	}{
 		{
 			name: "code and status match",
-			err: &s2.S2Error{
+			err: &s2.ServerError{
 				Code:    "basin_deletion_pending",
 				Message: "Basin deleted while trying to reconfigure",
 				Status:  409,
@@ -90,17 +90,17 @@ func TestIsBasinDeletionPending(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "message fallback matches",
-			err: &s2.S2Error{
+			name: "message without code",
+			err: &s2.ServerError{
 				Code:    "",
 				Message: "Basin is being deleted",
 				Status:  409,
 			},
-			want: true,
+			want: false,
 		},
 		{
 			name: "wrong status",
-			err: &s2.S2Error{
+			err: &s2.ServerError{
 				Code:    "basin_deletion_pending",
 				Message: "Basin is being deleted",
 				Status:  404,
@@ -124,11 +124,11 @@ func TestIsBasinDeletionPending(t *testing.T) {
 func TestIsTransactionConflict(t *testing.T) {
 	t.Parallel()
 
-	if !isTransactionConflict(&s2.S2Error{Code: "transaction_conflict", Status: 409}) {
+	if !isTransactionConflict(&s2.ServerError{Code: "transaction_conflict", Status: 409}) {
 		t.Fatal("expected transaction_conflict with HTTP 409 to match")
 	}
 
-	if isTransactionConflict(&s2.S2Error{Code: "resource_already_exists", Status: 409}) {
+	if isTransactionConflict(&s2.ServerError{Code: "resource_already_exists", Status: 409}) {
 		t.Fatal("did not expect resource_already_exists to match transaction conflict")
 	}
 }
@@ -136,13 +136,13 @@ func TestIsTransactionConflict(t *testing.T) {
 func TestIsUnavailable(t *testing.T) {
 	t.Parallel()
 
-	if !isUnavailable(&s2.S2Error{Code: "unavailable", Status: 503}) {
+	if !isUnavailable(&s2.ServerError{Code: "unavailable", Status: 503}) {
 		t.Fatal("expected unavailable code with HTTP 503 to match")
 	}
-	if !isUnavailable(&s2.S2Error{Code: "", Status: 503}) {
+	if !isUnavailable(&s2.ServerError{Code: "", Status: 503}) {
 		t.Fatal("expected HTTP 503 to match")
 	}
-	if isUnavailable(&s2.S2Error{Code: "permission_denied", Status: 403}) {
+	if isUnavailable(&s2.ServerError{Code: "permission_denied", Status: 403}) {
 		t.Fatal("did not expect permission_denied to match unavailable")
 	}
 }
@@ -150,11 +150,14 @@ func TestIsUnavailable(t *testing.T) {
 func TestIsNotFoundByCode(t *testing.T) {
 	t.Parallel()
 
-	if !isNotFound(&s2.S2Error{Code: "stream_not_found", Status: 0}) {
+	if !isNotFound(&s2.ServerError{Code: "stream_not_found", Status: 404}) {
 		t.Fatal("expected stream_not_found code to be treated as not found")
 	}
-	if !isNotFound(&s2.S2Error{Code: "access_token_not_found", Status: 0}) {
+	if !isNotFound(&s2.ServerError{Code: "access_token_not_found", Status: 404}) {
 		t.Fatal("expected access_token_not_found code to be treated as not found")
+	}
+	if isNotFound(&s2.ServerError{Message: "404 page not found", Status: 404}) {
+		t.Fatal("a 404 without an S2 code must not be treated as a missing resource")
 	}
 }
 

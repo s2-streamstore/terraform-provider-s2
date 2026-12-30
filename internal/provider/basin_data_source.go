@@ -105,8 +105,8 @@ func (d *BasinDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 	}
 
 	basinName := s2.BasinName(config.Name.ValueString())
-	basinConfig, err := d.client.Basins.GetConfig(ctx, basinName)
-	if err != nil && !isUnavailable(err) {
+	basinConfig, err := oneAtATime(ctx, d.client.Basins.GetConfig, basinName)
+	if err != nil {
 		if isNotFound(err) || isBasinDeletionPending(err) {
 			resp.Diagnostics.AddError("Basin Not Found", fmt.Sprintf("No basin named %q was found.", basinName))
 			return
@@ -115,7 +115,7 @@ func (d *BasinDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 		return
 	}
 
-	basinInfo, found, err := findBasinByName(ctx, d.client, basinName, true)
+	basinInfo, found, err := findBasinByName(ctx, d.client, basinName)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed Listing Basin", err.Error())
 		return
