@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,11 +17,10 @@ import (
 )
 
 const (
-	basinAsyncTimeout    = 5 * time.Minute
-	streamDeleteTimeout  = 2 * time.Minute
-	initialPollBackoff   = 500 * time.Millisecond
-	maxPollBackoff       = 5 * time.Second
-	defaultListPageLimit = 1000
+	basinAsyncTimeout   = 5 * time.Minute
+	streamDeleteTimeout = 2 * time.Minute
+	initialPollBackoff  = 500 * time.Millisecond
+	maxPollBackoff      = 5 * time.Second
 )
 
 type StreamConfigModel struct {
@@ -195,7 +196,7 @@ func flattenRetentionPolicy(rp *s2.RetentionPolicy) RetentionPolicyModel {
 	}
 
 	if rp.Age != nil {
-		model.Age = types.Int64Value(*rp.Age)
+		model.Age = types.Int64Value(int64(*rp.Age))
 	}
 	if rp.Infinite != nil {
 		model.Infinite = types.BoolValue(true)
@@ -229,7 +230,7 @@ func flattenDeleteOnEmpty(doe *s2.DeleteOnEmptyConfig) DeleteOnEmptyModel {
 		return DeleteOnEmptyModel{MinAgeSecs: types.Int64Value(0)}
 	}
 
-	return DeleteOnEmptyModel{MinAgeSecs: types.Int64Value(*doe.MinAgeSecs)}
+	return DeleteOnEmptyModel{MinAgeSecs: types.Int64Value(int64(*doe.MinAgeSecs))}
 }
 
 func flattenAccessTokenScope(ctx context.Context, scope s2.AccessTokenScope) (AccessTokenScopeModel, diag.Diagnostics) {
@@ -380,8 +381,7 @@ func expandRetentionPolicy(model RetentionPolicyModel) *s2.RetentionPolicy {
 	setAny := false
 
 	if !model.Age.IsNull() && !model.Age.IsUnknown() {
-		age := model.Age.ValueInt64()
-		policy.Age = &age
+		policy.Age = new(uint64(model.Age.ValueInt64()))
 		setAny = true
 	}
 
@@ -424,8 +424,7 @@ func expandDeleteOnEmpty(model DeleteOnEmptyModel) *s2.DeleteOnEmptyConfig {
 	if model.MinAgeSecs.IsNull() || model.MinAgeSecs.IsUnknown() {
 		return nil
 	}
-	minAge := model.MinAgeSecs.ValueInt64()
-	return &s2.DeleteOnEmptyConfig{MinAgeSecs: &minAge}
+	return &s2.DeleteOnEmptyConfig{MinAgeSecs: new(uint64(model.MinAgeSecs.ValueInt64()))}
 }
 
 func expandAccessTokenScope(ctx context.Context, model AccessTokenScopeModel) (s2.AccessTokenScope, diag.Diagnostics) {
@@ -646,7 +645,7 @@ func waitForBasinDeletion(ctx context.Context, client *s2.Client, name s2.BasinN
 	backoff := initialPollBackoff
 
 	for {
-		_, found, err := findBasinByName(ctx, client, name, true)
+		_, found, err := findBasinByName(ctx, client, name)
 		if err != nil {
 			if isNotFound(err) {
 				return nil
@@ -676,7 +675,7 @@ func waitForStreamDeletion(ctx context.Context, client *s2.Client, basin string,
 			if isBasinDeletionPending(err) {
 				return nil
 			}
-			if isStreamDeletionPending(err) || isTransactionConflict(err) || isConflict(err) {
+			if isStreamDeletionPending(err) || isTransactionConflict(err) {
 				if err := sleepWithBackoff(ctx, deadline, &backoff); err != nil {
 					return fmt.Errorf("timed out waiting for stream %q in basin %q deletion", name, basin)
 				}
@@ -691,147 +690,78 @@ func waitForStreamDeletion(ctx context.Context, client *s2.Client, basin string,
 	}
 }
 
-func isNotFound(err error) bool {
-	var apiErr *s2.S2Error
-	if !errors.As(err, &apiErr) {
+// hasErrorCode reports whether err is a server error carrying one of codes. A
+// response without a recognized code, such as a proxy's or a wrong endpoint's
+// 404, never matches, so it cannot be mistaken for a missing resource.
+func hasErrorCode(err error, codes ...s2.ErrorCode) bool {
+	var serverErr *s2.ServerError
+	if !errors.As(err, &serverErr) {
 		return false
 	}
-	if apiErr.Status == 404 {
-		return true
-	}
-	return strings.EqualFold(apiErr.Code, "basin_not_found") ||
-		strings.EqualFold(apiErr.Code, "stream_not_found") ||
-		strings.EqualFold(apiErr.Code, "access_token_not_found")
+	code, ok := serverErr.KnownCode()
+	return ok && slices.Contains(codes, code)
 }
 
-func isConflict(err error) bool {
-	var apiErr *s2.S2Error
-	return errors.As(err, &apiErr) && apiErr.Status == 409
+func isNotFound(err error) bool {
+	return hasErrorCode(err, s2.ErrorCodeBasinNotFound, s2.ErrorCodeStreamNotFound, s2.ErrorCodeAccessTokenNotFound)
 }
 
 func isUnavailable(err error) bool {
-	var apiErr *s2.S2Error
-	if !errors.As(err, &apiErr) {
-		return false
-	}
-	return apiErr.Status == 503 || strings.EqualFold(apiErr.Code, "unavailable")
+	var serverErr *s2.ServerError
+	return errors.As(err, &serverErr) && serverErr.Status == http.StatusServiceUnavailable
 }
 
 func isResourceAlreadyExists(err error) bool {
-	var apiErr *s2.S2Error
-	if !errors.As(err, &apiErr) {
-		return false
-	}
-	if apiErr.Status != 409 {
-		return false
-	}
-	return strings.EqualFold(apiErr.Code, "resource_already_exists")
+	return hasErrorCode(err, s2.ErrorCodeResourceAlreadyExists)
 }
 
 func isTransactionConflict(err error) bool {
-	var apiErr *s2.S2Error
-	if !errors.As(err, &apiErr) {
-		return false
-	}
-	if apiErr.Status != 409 {
-		return false
-	}
-	return strings.EqualFold(apiErr.Code, "transaction_conflict")
+	return hasErrorCode(err, s2.ErrorCodeTransactionConflict)
 }
 
 func isBasinDeletionPending(err error) bool {
-	var apiErr *s2.S2Error
-	if !errors.As(err, &apiErr) {
-		return false
-	}
-	if apiErr.Status != 409 {
-		return false
-	}
-
-	if strings.EqualFold(apiErr.Code, "basin_deletion_pending") {
-		return true
-	}
-
-	msg := strings.ToLower(apiErr.Message)
-	return strings.Contains(msg, "basin") && strings.Contains(msg, "delet")
+	return hasErrorCode(err, s2.ErrorCodeBasinDeletionPending)
 }
 
 func isStreamDeletionPending(err error) bool {
-	var apiErr *s2.S2Error
-	if !errors.As(err, &apiErr) {
-		return false
-	}
-	if apiErr.Status != 409 {
-		return false
-	}
-
-	if strings.EqualFold(apiErr.Code, "stream_deletion_pending") {
-		return true
-	}
-
-	return strings.EqualFold(apiErr.Message, "Stream is being deleted")
+	return hasErrorCode(err, s2.ErrorCodeStreamDeletionPending)
 }
 
-func findBasinByName(ctx context.Context, client *s2.Client, name s2.BasinName, includeDeleted bool) (s2.BasinInfo, bool, error) {
-	iter := client.Basins.Iter(ctx, &s2.ListBasinsArgs{
-		Prefix:         string(name),
-		Limit:          s2.Ptr(defaultListPageLimit),
-		IncludeDeleted: includeDeleted,
-	})
+// The find functions below list a single item: listings are in lexicographic
+// order, so an exact match sorts before every other name it is a prefix of.
+// Resources that are still being deleted are included.
 
-	for iter.Next() {
-		candidate := iter.Value()
-		if candidate.Name == name {
-			return candidate, true, nil
-		}
-	}
-
-	if err := iter.Err(); err != nil {
+func findBasinByName(ctx context.Context, client *s2.Client, name s2.BasinName) (s2.BasinInfo, bool, error) {
+	page, err := client.Basins.List(ctx, &s2.ListBasinsArgs{Prefix: string(name), Limit: new(1)})
+	if err != nil {
 		return s2.BasinInfo{}, false, err
 	}
-
-	return s2.BasinInfo{}, false, nil
+	if len(page.Basins) == 0 || page.Basins[0].Name != name {
+		return s2.BasinInfo{}, false, nil
+	}
+	return page.Basins[0], true, nil
 }
 
-func findStreamByName(ctx context.Context, client *s2.Client, basin string, name s2.StreamName, includeDeleted bool) (s2.StreamInfo, bool, error) {
-	iter := client.Basin(basin).Streams.Iter(ctx, &s2.ListStreamsArgs{
-		Prefix:         string(name),
-		Limit:          s2.Ptr(defaultListPageLimit),
-		IncludeDeleted: includeDeleted,
-	})
-
-	for iter.Next() {
-		candidate := iter.Value()
-		if candidate.Name == name {
-			return candidate, true, nil
-		}
-	}
-
-	if err := iter.Err(); err != nil {
+func findStreamByName(ctx context.Context, client *s2.Client, basin string, name s2.StreamName) (s2.StreamInfo, bool, error) {
+	page, err := client.Basin(basin).Streams.List(ctx, &s2.ListStreamsArgs{Prefix: string(name), Limit: new(1)})
+	if err != nil {
 		return s2.StreamInfo{}, false, err
 	}
-
-	return s2.StreamInfo{}, false, nil
+	if len(page.Streams) == 0 || page.Streams[0].Name != name {
+		return s2.StreamInfo{}, false, nil
+	}
+	return page.Streams[0], true, nil
 }
 
 func findAccessTokenByID(ctx context.Context, client *s2.Client, id s2.AccessTokenID) (s2.AccessTokenInfo, bool, error) {
-	iter := client.AccessTokens.Iter(ctx, &s2.ListAccessTokensArgs{
-		Prefix: string(id),
-		Limit:  s2.Ptr(defaultListPageLimit),
-	})
-
-	for iter.Next() {
-		candidate := iter.Value()
-		if candidate.ID == id {
-			return candidate, true, nil
-		}
-	}
-
-	if err := iter.Err(); err != nil {
+	page, err := client.AccessTokens.List(ctx, &s2.ListAccessTokensArgs{Prefix: string(id), Limit: new(1)})
+	if err != nil {
 		return s2.AccessTokenInfo{}, false, err
 	}
-
-	return s2.AccessTokenInfo{}, false, nil
+	if len(page.AccessTokens) == 0 || page.AccessTokens[0].ID != id {
+		return s2.AccessTokenInfo{}, false, nil
+	}
+	return page.AccessTokens[0], true, nil
 }
 
 func basinStateValue(info s2.BasinInfo) types.String {

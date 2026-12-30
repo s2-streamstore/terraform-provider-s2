@@ -5,8 +5,11 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 )
 
+// streamNameValidators allows up to 512 bytes, which older streams can have.
+// The server limits the names of new streams to 253 bytes.
 func streamNameValidators() []validator.String {
 	return []validator.String{
-		stringvalidator.UTF8LengthBetween(1, 512),
+		stringvalidator.LengthBetween(1, 512),
+		stringvalidator.NoneOf(".", ".."),
 	}
 }

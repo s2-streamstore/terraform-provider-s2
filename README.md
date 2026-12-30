@@ -100,7 +100,7 @@ The [`examples`](./examples) directory includes ready-to-run configurations:
 
 Requirements:
 
-- Go `1.24+`
+- Go `1.26+`
 - Terraform `>= 1.5.0`
 
 Common commands:

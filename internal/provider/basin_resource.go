@@ -68,9 +68,7 @@ func (r *BasinResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 					stringplanmodifier.RequiresReplace(),
 					stringplanmodifier.UseStateForUnknown(),
 				},
-				Validators: []validator.String{
-					stringvalidator.LengthBetween(1, 64),
-				},
+				Validators: locationNameValidators(),
 			},
 			"state": schema.StringAttribute{
 				Computed: true,
@@ -132,6 +130,7 @@ func (r *BasinResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 							"infinite": schema.BoolAttribute{
 								Optional: true,
 								Validators: []validator.Bool{
+									boolvalidator.Equals(true),
 									boolvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("age")),
 								},
 							},
@@ -292,7 +291,7 @@ func (r *BasinResource) Read(ctx context.Context, req resource.ReadRequest, resp
 			return
 		}
 		if isUnavailable(err) {
-			basinInfo, found, listErr := findBasinByName(ctx, r.client, name, true)
+			basinInfo, found, listErr := findBasinByName(ctx, r.client, name)
 			if listErr != nil {
 				resp.Diagnostics.AddError("Failed Listing Basin", listErr.Error())
 				return
@@ -314,7 +313,7 @@ func (r *BasinResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		return
 	}
 
-	basinInfo, found, err := findBasinByName(ctx, r.client, name, true)
+	basinInfo, found, err := findBasinByName(ctx, r.client, name)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed Listing Basin", err.Error())
 		return
@@ -400,7 +399,7 @@ func (r *BasinResource) Update(ctx context.Context, req resource.UpdateRequest, 
 		return
 	}
 
-	basinInfo, found, err := findBasinByName(ctx, r.client, s2.BasinName(plan.Name.ValueString()), true)
+	basinInfo, found, err := findBasinByName(ctx, r.client, s2.BasinName(plan.Name.ValueString()))
 	if err != nil {
 		resp.Diagnostics.AddError("Failed Listing Basin", err.Error())
 		return

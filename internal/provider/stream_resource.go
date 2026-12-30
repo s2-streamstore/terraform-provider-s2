@@ -87,6 +87,9 @@ func (r *StreamResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 		},
 		Blocks: map[string]schema.Block{
 			"retention_policy": schema.SingleNestedBlock{
+				Validators: []validator.Object{
+					retentionPolicySetValidator{},
+				},
 				PlanModifiers: []planmodifier.Object{
 					objectplanmodifier.UseStateForUnknown(),
 				},
@@ -101,6 +104,7 @@ func (r *StreamResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"infinite": schema.BoolAttribute{
 						Optional: true,
 						Validators: []validator.Bool{
+							boolvalidator.Equals(true),
 							boolvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("age")),
 						},
 					},
@@ -222,7 +226,7 @@ func (r *StreamResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 
-	streamInfo, found, err := findStreamByName(ctx, r.client, state.Basin.ValueString(), s2.StreamName(state.Name.ValueString()), true)
+	streamInfo, found, err := findStreamByName(ctx, r.client, state.Basin.ValueString(), s2.StreamName(state.Name.ValueString()))
 	if err != nil {
 		resp.Diagnostics.AddError("Failed Listing Stream", err.Error())
 		return
@@ -291,7 +295,7 @@ func (r *StreamResource) Update(ctx context.Context, req resource.UpdateRequest,
 
 	createdAt := prior.CreatedAt.ValueString()
 	cipher := prior.Cipher
-	streamInfo, found, err := findStreamByName(ctx, r.client, plan.Basin.ValueString(), s2.StreamName(plan.Name.ValueString()), true)
+	streamInfo, found, err := findStreamByName(ctx, r.client, plan.Basin.ValueString(), s2.StreamName(plan.Name.ValueString()))
 	if err == nil && found {
 		createdAt = streamInfo.CreatedAt.Format(time.RFC3339Nano)
 		cipher = cipherValue(streamInfo.Cipher)

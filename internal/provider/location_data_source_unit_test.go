@@ -29,7 +29,7 @@ func TestLocationStorageClasses(t *testing.T) {
 		},
 		{
 			name:         "future class",
-			info:         s2.LocationInfo{StorageClasses: []string{"future"}, DefaultStorageClass: s2.Ptr("future")},
+			info:         s2.LocationInfo{StorageClasses: []string{"future"}, DefaultStorageClass: new("future")},
 			classes:      types.ListValueMust(types.StringType, []attr.Value{types.StringValue("future")}),
 			defaultClass: types.StringValue("future"),
 		},

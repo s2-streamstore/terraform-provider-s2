@@ -115,7 +115,7 @@ func (d *StreamDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 		return
 	}
 
-	streamInfo, found, err := findStreamByName(ctx, d.client, config.Basin.ValueString(), s2.StreamName(config.Name.ValueString()), true)
+	streamInfo, found, err := findStreamByName(ctx, d.client, config.Basin.ValueString(), s2.StreamName(config.Name.ValueString()))
 	if err != nil {
 		resp.Diagnostics.AddError("Failed Listing Streams", err.Error())
 		return

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"fmt"
+	"regexp"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -164,4 +165,45 @@ resource "s2_stream" "test" {
   name  = %q
 }
 `, basinResourceName, basinName, basinResourceName, streamName)
+}
+
+func TestAccStreamResource_retentionPolicy(t *testing.T) {
+	t.Parallel()
+
+	basinName := testAccBasinName()
+	config := func(retention string) string {
+		return fmt.Sprintf(`
+provider "s2" {}
+
+resource "s2_basin" "test" {
+  name = %q
+}
+
+resource "s2_stream" "test" {
+  basin = s2_basin.test.name
+  name  = "events"
+
+  retention_policy {
+    %s
+  }
+}
+`, basinName, retention)
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories(),
+		Steps: []resource.TestStep{
+			{Config: config(""), ExpectError: regexp.MustCompile("Empty Retention Policy")},
+			{Config: config("infinite = false"), ExpectError: regexp.MustCompile("Invalid Attribute Value")},
+			{
+				Config: config("infinite = true"),
+				Check:  resource.TestCheckResourceAttr("s2_stream.test", "retention_policy.infinite", "true"),
+			},
+			{
+				Config: config("age = 3600"),
+				Check:  resource.TestCheckResourceAttr("s2_stream.test", "retention_policy.age", "3600"),
+			},
+		},
+	})
 }

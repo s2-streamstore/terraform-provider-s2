@@ -11,9 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/objectplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -59,12 +57,16 @@ func (r *AccessTokenResource) Schema(_ context.Context, _ resource.SchemaRequest
 					stringplanmodifier.RequiresReplace(),
 				},
 				Validators: []validator.String{
-					stringvalidator.UTF8LengthBetween(1, 96),
+					stringvalidator.LengthBetween(1, 96),
+					stringvalidator.NoneOf(".", ".."),
 				},
 			},
 			"id": schema.StringAttribute{
 				Computed:    true,
 				Description: "Terraform resource identifier, equal to token_id.",
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 			},
 			"auto_prefix_streams": schema.BoolAttribute{
 				Optional: true,
@@ -79,8 +81,8 @@ func (r *AccessTokenResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Computed:    true,
 				Description: "RFC3339 timestamp when the token expires, for example 2030-01-01T00:00:00Z.",
 				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
 					stringplanmodifier.UseStateForUnknown(),
+					requiresReplaceIfExpiryChanged(),
 				},
 				Validators: []validator.String{
 					rfc3339TimestampString(),
@@ -89,19 +91,19 @@ func (r *AccessTokenResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"access_token": schema.StringAttribute{
 				Computed:  true,
 				Sensitive: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 			},
 			"scope": schema.SingleNestedAttribute{
 				Required: true,
 				PlanModifiers: []planmodifier.Object{
-					objectplanmodifier.RequiresReplace(),
+					requiresReplaceIfScopeChanged(),
 				},
 				Attributes: map[string]schema.Attribute{
 					"ops": schema.SetAttribute{
 						Optional:    true,
 						ElementType: types.StringType,
-						PlanModifiers: []planmodifier.Set{
-							setplanmodifier.RequiresReplace(),
-						},
 						Validators: []validator.Set{
 							setvalidator.ValueStringsAre(stringvalidator.OneOf(accessTokenOperations()...)),
 						},
@@ -111,16 +113,13 @@ func (r *AccessTokenResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"access_tokens": resourceSetAttributeSchema(),
 					"op_groups": schema.SingleNestedAttribute{
 						Optional: true,
-						PlanModifiers: []planmodifier.Object{
-							objectplanmodifier.RequiresReplace(),
-						},
 						Attributes: map[string]schema.Attribute{
-							"account_read":  schema.BoolAttribute{Optional: true, PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplace()}},
-							"account_write": schema.BoolAttribute{Optional: true, PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplace()}},
-							"basin_read":    schema.BoolAttribute{Optional: true, PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplace()}},
-							"basin_write":   schema.BoolAttribute{Optional: true, PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplace()}},
-							"stream_read":   schema.BoolAttribute{Optional: true, PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplace()}},
-							"stream_write":  schema.BoolAttribute{Optional: true, PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplace()}},
+							"account_read":  schema.BoolAttribute{Optional: true},
+							"account_write": schema.BoolAttribute{Optional: true},
+							"basin_read":    schema.BoolAttribute{Optional: true},
+							"basin_write":   schema.BoolAttribute{Optional: true},
+							"stream_read":   schema.BoolAttribute{Optional: true},
+							"stream_write":  schema.BoolAttribute{Optional: true},
 						},
 					},
 				},
@@ -130,25 +129,17 @@ func (r *AccessTokenResource) Schema(_ context.Context, _ resource.SchemaRequest
 }
 
 func resourceSetAttributeSchema() schema.SingleNestedAttribute {
-	stringPlanModifiers := []planmodifier.String{}
-	stringPlanModifiers = append(stringPlanModifiers, stringplanmodifier.RequiresReplace())
-
 	return schema.SingleNestedAttribute{
 		Optional: true,
-		PlanModifiers: []planmodifier.Object{
-			objectplanmodifier.RequiresReplace(),
-		},
 		Attributes: map[string]schema.Attribute{
 			"exact": schema.StringAttribute{
-				Optional:      true,
-				PlanModifiers: stringPlanModifiers,
+				Optional: true,
 				Validators: []validator.String{
 					stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("prefix")),
 				},
 			},
 			"prefix": schema.StringAttribute{
-				Optional:      true,
-				PlanModifiers: stringPlanModifiers,
+				Optional: true,
 				Validators: []validator.String{
 					stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("exact")),
 				},
@@ -304,7 +295,26 @@ func (r *AccessTokenResource) Create(ctx context.Context, req resource.CreateReq
 		return
 	}
 
-	info, found, err := findAccessTokenByID(ctx, r.client, s2.AccessTokenID(plan.TokenID.ValueString()))
+	state := AccessTokenResourceModel{
+		TokenID:           plan.TokenID,
+		ID:                plan.TokenID,
+		AutoPrefixStreams: types.BoolValue(plan.AutoPrefixStreams.ValueBool()),
+		ExpiresAt:         plan.ExpiresAt,
+		AccessToken:       types.StringValue(issueResp.AccessToken),
+		Scope:             plan.Scope,
+	}
+	if state.ExpiresAt.IsUnknown() {
+		state.ExpiresAt = types.StringNull()
+	}
+	// The token exists from here on, so record it before anything else can fail.
+	// Otherwise it would be live but unknown to Terraform.
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !state.ExpiresAt.IsNull() {
+		return
+	}
+
+	// Without expires_at, the token inherits the expiry of the issuing token.
+	info, found, err := findAccessTokenByID(ctx, r.client, issueArgs.ID)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed Verifying Access Token", err.Error())
 		return
@@ -313,27 +323,7 @@ func (r *AccessTokenResource) Create(ctx context.Context, req resource.CreateReq
 		resp.Diagnostics.AddError("Access Token Not Found", fmt.Sprintf("Access token %q was issued but not found in list response.", plan.TokenID.ValueString()))
 		return
 	}
-
-	state := AccessTokenResourceModel{
-		TokenID:           plan.TokenID,
-		ID:                plan.TokenID,
-		AutoPrefixStreams: plan.AutoPrefixStreams,
-		ExpiresAt:         plan.ExpiresAt,
-		AccessToken:       types.StringValue(issueResp.AccessToken),
-		Scope:             plan.Scope,
-	}
-
-	if state.AutoPrefixStreams.IsUnknown() || state.AutoPrefixStreams.IsNull() {
-		state.AutoPrefixStreams = types.BoolValue(info.AutoPrefixStreams)
-	}
-	if state.ExpiresAt.IsUnknown() || state.ExpiresAt.IsNull() {
-		if info.ExpiresAt != nil {
-			state.ExpiresAt = types.StringValue(info.ExpiresAt.UTC().Format(time.RFC3339))
-		} else {
-			state.ExpiresAt = types.StringNull()
-		}
-	}
-
+	state.ExpiresAt = expiresAtValue(state.ExpiresAt, info.ExpiresAt)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -355,13 +345,8 @@ func (r *AccessTokenResource) Read(ctx context.Context, req resource.ReadRequest
 		return
 	}
 
-	scopeState, scopeDiags := flattenAccessTokenScope(ctx, info.Scope)
+	scope, scopeDiags := accessTokenScopeValue(ctx, state.Scope, info.Scope)
 	resp.Diagnostics.Append(scopeDiags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	scopeObj, scopeObjDiags := types.ObjectValueFrom(ctx, accessTokenScopeAttrTypes(), scopeState)
-	resp.Diagnostics.Append(scopeObjDiags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -370,20 +355,29 @@ func (r *AccessTokenResource) Read(ctx context.Context, req resource.ReadRequest
 		TokenID:           types.StringValue(string(info.ID)),
 		ID:                types.StringValue(string(info.ID)),
 		AutoPrefixStreams: types.BoolValue(info.AutoPrefixStreams),
-		ExpiresAt:         types.StringNull(),
+		ExpiresAt:         expiresAtValue(state.ExpiresAt, info.ExpiresAt),
 		AccessToken:       state.AccessToken,
-		Scope:             scopeObj,
+		Scope:             scope,
 	}
-	if info.ExpiresAt != nil {
-		newState.ExpiresAt = types.StringValue(info.ExpiresAt.UTC().Format(time.RFC3339))
-	}
-
-	newState.AccessToken = state.AccessToken
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &newState)...)
 }
 
-func (r *AccessTokenResource) Update(context.Context, resource.UpdateRequest, *resource.UpdateResponse) {
+// Update only records the new spelling of an equivalent configuration. Access
+// tokens are immutable, so every other change requires replacement.
+func (r *AccessTokenResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state AccessTokenResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	if !plan.ExpiresAt.IsUnknown() {
+		state.ExpiresAt = plan.ExpiresAt
+	}
+	state.Scope = plan.Scope
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
 func (r *AccessTokenResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

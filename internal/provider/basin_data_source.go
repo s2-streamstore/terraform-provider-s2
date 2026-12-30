@@ -115,7 +115,7 @@ func (d *BasinDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 		return
 	}
 
-	basinInfo, found, err := findBasinByName(ctx, d.client, basinName, true)
+	basinInfo, found, err := findBasinByName(ctx, d.client, basinName)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed Listing Basin", err.Error())
 		return

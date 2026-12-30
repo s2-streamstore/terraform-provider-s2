@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"strings"
 
@@ -87,15 +88,16 @@ func (p *S2Provider) Configure(ctx context.Context, req provider.ConfigureReques
 		return
 	}
 
-	clientOptions := &s2.ClientOptions{}
-	if accountEndpoint != "" {
-		clientOptions.BaseURL = accountEndpointToBaseURL(accountEndpoint)
+	client, err := s2.New(accessToken, &s2.ClientOptions{
+		Endpoints: clientEndpoints(accountEndpoint, basinEndpoint),
+		// The SDK's own connection pool ignores proxy environment variables.
+		// An http.Client on the default transport honors them.
+		HTTPClient: &http.Client{},
+	})
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid S2 Client Configuration", err.Error())
+		return
 	}
-	if basinEndpoint != "" {
-		clientOptions.MakeBasinBaseURL = basinEndpointToMakeBasinBaseURL(basinEndpoint)
-	}
-
-	client := s2.New(accessToken, clientOptions)
 	resp.DataSourceData = client
 	resp.ResourceData = client
 }
@@ -117,39 +119,37 @@ func (p *S2Provider) DataSources(_ context.Context) []func() datasource.DataSour
 	}
 }
 
-// basinEndpointToMakeBasinBaseURL returns a MakeBasinBaseURL function for the given basin
-// endpoint. The endpoint may contain a {basin} placeholder in the host (e.g. "{basin}.b.s2.dev"),
-// which is replaced with the actual basin name at call time.
-func basinEndpointToMakeBasinBaseURL(endpoint string) func(string) string {
-	return func(basin string) string {
-		return accountEndpointToBaseURL(strings.ReplaceAll(endpoint, "{basin}", basin))
+const (
+	defaultAccountEndpoint = "a.s2.dev"
+	defaultBasinEndpoint   = "{basin}.b.s2.dev"
+)
+
+// clientEndpoints returns the SDK endpoints for the user-supplied ones, or nil
+// if neither is set. The SDK needs both, so an unset one gets its default.
+func clientEndpoints(account, basin string) *s2.Endpoints {
+	if account == "" && basin == "" {
+		return nil
 	}
+	if account == "" {
+		account = defaultAccountEndpoint
+	}
+	if basin == "" {
+		basin = defaultBasinEndpoint
+	}
+	return &s2.Endpoints{Account: normalizeEndpoint(account), Basin: normalizeEndpoint(basin)}
 }
 
-// accountEndpointToBaseURL converts a user-supplied endpoint (e.g. "a.s2.dev" or
-// "localhost:8080") to the full base URL used by the SDK (e.g. "https://a.s2.dev/v1").
-// A scheme is added when absent (http for localhost, https otherwise).
-// /v1 is appended when the endpoint has no explicit path component.
-func accountEndpointToBaseURL(endpoint string) string {
-	if !strings.Contains(endpoint, "://") {
-		host := endpoint
-		if idx := strings.Index(endpoint, "/"); idx != -1 {
-			host = endpoint[:idx]
-		}
-		// Strip port for localhost check.
-		if idx := strings.LastIndex(host, ":"); idx != -1 {
-			host = host[:idx]
-		}
-		scheme := "https"
-		if host == "localhost" || host == "127.0.0.1" {
-			scheme = "http"
-		}
-		endpoint = scheme + "://" + endpoint
+// normalizeEndpoint adapts endpoint forms this provider has always accepted to
+// what the SDK takes: it drops an explicit /v1 path, which the SDK adds itself,
+// and defaults local endpoints to http.
+func normalizeEndpoint(endpoint string) string {
+	endpoint = strings.TrimSuffix(strings.TrimSuffix(endpoint, "/"), "/v1")
+	if strings.Contains(endpoint, "://") {
+		return endpoint
 	}
-	// If no path after scheme://host, append /v1.
-	afterScheme := endpoint[strings.Index(endpoint, "://")+3:]
-	if !strings.Contains(afterScheme, "/") {
-		return endpoint + "/v1"
+	host, _, _ := strings.Cut(endpoint, ":")
+	if host == "localhost" || host == "127.0.0.1" {
+		return "http://" + endpoint
 	}
 	return endpoint
 }
